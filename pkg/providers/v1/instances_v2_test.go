@@ -30,6 +30,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cloud-provider-aws/pkg/providers/v1/config"
 	"k8s.io/cloud-provider-aws/pkg/services"
 )
 
@@ -116,6 +118,84 @@ func TestInstanceExists(t *testing.T) {
 			} else {
 				assert.False(t, result)
 			}
+		})
+	}
+}
+
+func TestInstanceExistsNoProviderIDInstanceGone(t *testing.T) {
+	// Only the self-instance exists in the cloud; the node under test has no
+	// providerID and no backing instance, mirroring an instance deleted before
+	// its providerID was ever set. Its name doesn't match any live instance's
+	// private DNS name, so the node-name lookup in getProviderID resolves to
+	// InstanceNotFound.
+	self := makeInstance("i-self", "192.168.0.1", "1.2.3.4", "ip-172-20-0-100.ec2.internal", "", nil, true)
+	c, _ := mockInstancesResp(&self, []*ec2types.Instance{&self})
+
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "ip-172-20-9-9.ec2.internal"},
+		Spec:       v1.NodeSpec{},
+	}
+
+	exists, err := c.InstanceExists(context.TODO(), node)
+	assert.NoError(t, err)
+	assert.False(t, exists)
+
+	shutdown, err := c.InstanceShutdown(context.TODO(), node)
+	assert.NoError(t, err)
+	assert.False(t, shutdown)
+}
+
+func TestInstanceExistsNoProviderIDRBNInstanceGone(t *testing.T) {
+	// The mocked EC2 API returns InvalidInstanceID.NotFound for every describe,
+	// mirroring a purged instance looked up by ID.
+	c := getCloudWithMockedDescribeInstances(false, "", "i-0123456789abcdef0")
+	// InstanceID dereferences selfAWSInstance; set it to a different node so the
+	// lookup falls through to the by-ID path rather than the self short-circuit.
+	c.selfAWSInstance = &awsInstance{nodeName: "i-self"}
+
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "i-0123456789abcdef0"},
+		Spec:       v1.NodeSpec{},
+	}
+
+	exists, err := c.InstanceExists(context.TODO(), node)
+	assert.NoError(t, err)
+	assert.False(t, exists)
+
+	shutdown, err := c.InstanceShutdown(context.TODO(), node)
+	assert.NoError(t, err)
+	assert.False(t, shutdown)
+}
+
+func TestInstanceExistsNoProviderIDInvalidIDNotDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		apiErr string
+	}{
+		{"malformed instance ID from DescribeInstances", "InvalidInstanceID.Malformed: The specified instance ID is malformed"},
+		{"invalid resource ID", "InvalidID: The ID 'i-kwok-fake' is not valid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockedEC2API := newMockedEC2API()
+			mockedEC2API.On("DescribeInstances", mock.Anything).Return(&ec2.DescribeInstancesOutput{}, errors.New(tc.apiErr))
+			c := &Cloud{
+				ec2:                     &awsSdkEC2{ec2: mockedEC2API},
+				describeInstanceBatcher: newdescribeInstanceBatcher(context.Background(), &awsSdkEC2{ec2: mockedEC2API}),
+				selfAWSInstance:         &awsInstance{nodeName: "i-self"},
+			}
+
+			node := &v1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "i-kwok-fake"},
+				Spec:       v1.NodeSpec{},
+			}
+
+			exists, err := c.InstanceExists(context.TODO(), node)
+			assert.Error(t, err)
+			assert.False(t, exists)
+
+			shutdown, err := c.InstanceShutdown(context.TODO(), node)
+			assert.Error(t, err)
+			assert.False(t, shutdown)
 		})
 	}
 }
@@ -314,6 +394,36 @@ func TestInstanceMetadata(t *testing.T) {
 		}
 		assert.Equal(t, awsServices.callCounts[instanceMetadataDescribeInstances], 1)
 	})
+
+	t.Run("Should limit ec2:DescribeNetworkInterfaces calls to a single request per Fargate node", func(t *testing.T) {
+		awsServices := newMockedFakeAWSServices(TestClusterID)
+		c, err := newAWSCloud(config.CloudConfig{}, awsServices)
+		if err != nil {
+			t.Fatalf("Error building aws cloud: %v", err)
+		}
+		var mockedTopologyManager MockedInstanceTopologyManager
+		c.instanceTopologyManager = &mockedTopologyManager
+		mockedTopologyManager.On("GetNodeTopology", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return((*ec2types.InstanceTopology)(nil), nil)
+		node := &v1.Node{
+			Spec: v1.NodeSpec{
+				ProviderID: "aws:///us-west-2c/1abc-2def/fargate-192.168.164.88",
+			},
+		}
+		describeNetworkInterfaces := "ec2:DescribeNetworkInterfaces:"
+		delete(awsServices.callCounts, describeNetworkInterfaces)
+
+		result, err := c.InstanceMetadata(context.TODO(), node)
+		if err != nil {
+			t.Errorf("Should not error getting InstanceMetadata: %s", err)
+		}
+		assert.Equal(t, 1, awsServices.callCounts[describeNetworkInterfaces])
+		assert.Equal(t, "us-west-2c", result.Zone)
+		assert.Equal(t, "us-west-2", result.Region)
+		assert.Equal(t, "", result.InstanceType)
+		assert.Equal(t, []v1.NodeAddress{
+			{Type: v1.NodeInternalIP, Address: "1.2.3.4"},
+		}, result.NodeAddresses)
+	})
 }
 
 func TestDescribeInstanceBatching(t *testing.T) {
@@ -504,6 +614,42 @@ func TestDescribeInstanceBatchingWithBatchedRequestFail(t *testing.T) {
 	}
 
 	mockedEC2API.AssertNumberOfCalls(t, "DescribeInstances", 3)
+}
+
+// TestDescribeInstanceBatchingWithMultipleInstanceIDs verifies that an input
+// containing multiple instance IDs is fanned out through the batcher and
+// returns aggregated results. Regression test for #1351.
+func TestDescribeInstanceBatchingWithMultipleInstanceIDs(t *testing.T) {
+	mockedEC2API := newMockedEC2API()
+	batcher := newdescribeInstanceBatcher(context.Background(), &awsSdkEC2{ec2: mockedEC2API})
+
+	mockedEC2API.On("DescribeInstances", mock.Anything).Return(&ec2.DescribeInstancesOutput{
+		Reservations: []ec2types.Reservation{
+			{
+				Instances: []ec2types.Instance{
+					{InstanceId: aws.String("Test-1")},
+					{InstanceId: aws.String("Test-2")},
+					{InstanceId: aws.String("Test-3")},
+				},
+			},
+		},
+	}, nil)
+
+	res, err := batcher.DescribeInstances(context.Background(), &ec2.DescribeInstancesInput{
+		InstanceIds: []string{"Test-1", "Test-2", "Test-3"},
+	})
+	assert.NoError(t, err)
+	assert.Len(t, res, 3)
+
+	gotIDs := map[string]bool{}
+	for _, instance := range res {
+		gotIDs[aws.ToString(instance.InstanceId)] = true
+	}
+	assert.True(t, gotIDs["Test-1"])
+	assert.True(t, gotIDs["Test-2"])
+	assert.True(t, gotIDs["Test-3"])
+
+	mockedEC2API.AssertNumberOfCalls(t, "DescribeInstances", 1)
 }
 
 func getCloudWithMockedDescribeInstances(instanceExists bool, instanceState ec2types.InstanceStateName, instanceID string) *Cloud {

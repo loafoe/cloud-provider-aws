@@ -329,10 +329,37 @@ func (ec2i *FakeEC2Impl) CreateSubnet(request *ec2types.Subnet) (*ec2.CreateSubn
 	return response, nil
 }
 
-// DescribeSubnets returns fake subnet descriptions
+// DescribeSubnets returns fake subnet descriptions. Only the vpc-id filter is
+// honored, all other filters are ignored.
 func (ec2i *FakeEC2Impl) DescribeSubnets(ctx context.Context, request *ec2.DescribeSubnetsInput, optFns ...func(*ec2.Options)) ([]ec2types.Subnet, error) {
 	ec2i.DescribeSubnetsInput = request
-	return ec2i.Subnets, nil
+	matches := []ec2types.Subnet{}
+	for _, subnet := range ec2i.Subnets {
+		if !subnetMatchesVPCFilter(subnet, request.Filters) {
+			continue
+		}
+		matches = append(matches, subnet)
+	}
+	return matches, nil
+}
+
+func subnetMatchesVPCFilter(subnet ec2types.Subnet, filters []ec2types.Filter) bool {
+	for _, filter := range filters {
+		if aws.ToString(filter.Name) != "vpc-id" {
+			continue
+		}
+		found := false
+		for _, value := range filter.Values {
+			if value == aws.ToString(subnet.VpcId) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // RemoveSubnets clears subnets on client
@@ -394,6 +421,9 @@ func (ec2i *FakeEC2Impl) CreateTags(ctx context.Context, input *ec2.CreateTagsIn
 				return nil, errors.New("InvalidInstanceID.NotFound: Instance not found")
 			}
 		}
+		if strings.HasPrefix(id, "i-invalid-id") {
+			return nil, errors.New("InvalidID: The ID '" + id + "' is not valid")
+		}
 	}
 	return &ec2.CreateTagsOutput{}, nil
 }
@@ -407,6 +437,9 @@ func (ec2i *FakeEC2Impl) DeleteTags(ctx context.Context, input *ec2.DeleteTagsIn
 
 		if id == "i-not-found" {
 			return nil, errors.New("InvalidInstanceID.NotFound: Instance not found")
+		}
+		if strings.HasPrefix(id, "i-invalid-id") {
+			return nil, errors.New("InvalidID: The ID '" + id + "' is not valid")
 		}
 	}
 	return &ec2.DeleteTagsOutput{}, nil
@@ -867,6 +900,7 @@ func contains(haystack []string, needle string) bool {
 
 // DescribeNetworkInterfaces returns list of ENIs for testing
 func (ec2i *FakeEC2Impl) DescribeNetworkInterfaces(ctx context.Context, input *ec2.DescribeNetworkInterfacesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeNetworkInterfacesOutput, error) {
+	ec2i.aws.countCall("ec2", "DescribeNetworkInterfaces", "")
 	fargateNodeNamePrefix := "fargate-"
 	networkInterface := []ec2types.NetworkInterface{
 		{
