@@ -98,6 +98,11 @@ const TagNameSubnetPublicELB = "kubernetes.io/role/elb"
 // value is "nlb"
 const ServiceAnnotationLoadBalancerType = "service.beta.kubernetes.io/aws-load-balancer-type"
 
+// ServiceAnnotationLoadBalancerALPNPolicy is the annotation used on the service
+// to specify an ALPN policy for an NLB TLS listener. Valid values are HTTP1Only,
+// HTTP2Only, HTTP2Optional, HTTP2Preferred, and None.
+const ServiceAnnotationLoadBalancerALPNPolicy = "service.beta.kubernetes.io/aws-load-balancer-alpn-policy"
+
 // ServiceAnnotationLoadBalancerInternal is the annotation used on the service
 // to indicate that we want an internal ELB.
 const ServiceAnnotationLoadBalancerInternal = "service.beta.kubernetes.io/aws-load-balancer-internal"
@@ -2327,6 +2332,18 @@ func (c *Cloud) ensureNLBSecurityGroup(ctx context.Context, clusterName string, 
 	return []string{securityGroupID}, true, nil // Managed SG: attach rules
 }
 
+// nlbListenerIPProtocol maps an NLB listener protocol to the IP protocol used
+// for EC2 security group ingress rules. NLB listeners are TCP, UDP, or TLS;
+// TLS runs over TCP, so anything that is not UDP maps to tcp. This avoids
+// passing "tls" to AuthorizeSecurityGroupIngress, which EC2 rejects with
+// "Invalid value 'tls' for IP protocol".
+func nlbListenerIPProtocol(protocol elbv2types.ProtocolEnum) string {
+	if protocol == elbv2types.ProtocolEnumUdp {
+		return "udp"
+	}
+	return "tcp"
+}
+
 // ensureNLBSecurityGroupRules ensures the NLB frontend security group rules are created and configured
 // based on the load balancer port mappings (Load Balancer listeners), allowing traffic from the
 // specified source ranges.
@@ -2350,7 +2367,7 @@ func (c *Cloud) ensureNLBSecurityGroupRules(ctx context.Context, securityGroupID
 		ingressRules.Insert(ec2types.IpPermission{
 			FromPort:   aws.Int32(int32(mapping.FrontendPort)),
 			ToPort:     aws.Int32(int32(mapping.FrontendPort)),
-			IpProtocol: aws.String(strings.ToLower(string((mapping.FrontendProtocol)))),
+			IpProtocol: aws.String(nlbListenerIPProtocol(mapping.FrontendProtocol)),
 			IpRanges:   ec2SourceRanges,
 		})
 	}
@@ -2428,7 +2445,7 @@ func (c *Cloud) EnsureLoadBalancer(ctx context.Context, clusterName string, apiS
 				portMapping.FrontendProtocol = elbv2types.ProtocolEnumTls
 				portMapping.SSLCertificateARN = certificateARN
 				portMapping.SSLPolicy = annotations[ServiceAnnotationLoadBalancerSSLNegotiationPolicy]
-
+				portMapping.ALPNPolicy = annotations[ServiceAnnotationLoadBalancerALPNPolicy]
 				if backendProtocol := annotations[ServiceAnnotationLoadBalancerBEProtocol]; backendProtocol == "ssl" {
 					portMapping.TrafficProtocol = elbv2types.ProtocolEnumTls
 				}
