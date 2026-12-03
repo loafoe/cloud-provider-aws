@@ -7,4 +7,9 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   labels: ["dependencies"],
   extends: ["config:best-practices", ":disableDependencyDashboard"],
+  // Cooldown: don't raise a PR for a release until it's been out this long.
+  // Keep an eye out for a fast-release dependency ending up grouped with
+  // slower ones under one packageRule -- that combination can stall the
+  // whole group's PR forever (see provider-zitadel's 4a8c427).
+  minimumReleaseAge: "2 days",
 }
