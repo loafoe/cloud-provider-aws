@@ -1,0 +1,10 @@
+// Declares that this repo opts in to Renovate management. Without a file
+// like this one committed in the repo, the self-hosted CLI run from
+// .github/workflows/renovate.yml treats it as "disabled" even with
+// onboarding turned off. Modeled on loafoe/k3s-on-ec2's
+// .github/renovate.json5 and loafoe/centcom's renovate.json5.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  labels: ["dependencies"],
+  extends: ["config:best-practices", ":disableDependencyDashboard"],
+}
