@@ -20,7 +20,7 @@ require (
 	github.com/aws/smithy-go v1.28.13
 	github.com/mitchellh/hashstructure/v2 v2.0.2
 	github.com/onsi/ginkgo/v2 v2.27.2
-	github.com/onsi/gomega v1.38.2
+	github.com/onsi/gomega v1.44.0
 	github.com/samber/lo v1.49.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.10
